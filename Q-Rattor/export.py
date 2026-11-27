@@ -32,7 +32,9 @@ COLUMNS = [
     "ats_match_pct", "job_keywords_missing_from_resume", "job_keywords_found_in_resume",
     "years_required", "sponsorship", "salary_mentioned",
     "job_type", "resume_layout", "fit_score", "resume_written_by", "resume_date",
+    "critic_score", "worth_applying", "fit_note", "critic_issues", "dogpatch_labs",
 ]
+OUT_XLSX = os.path.join(HERE, "jobs_to_apply.xlsx")
 
 def _has(term: str, text: str) -> bool:
     return re.search(r"(?<![a-z0-9+#])" + re.escape(term) + r"(?![a-z0-9+#])", text) is not None
@@ -116,6 +118,9 @@ def build_rows() -> list[dict]:
             "job_type": e.get("job_type", ""), "resume_layout": e.get("layout", ""),
             "fit_score": e.get("fit_score", ""), "resume_written_by": e.get("generator", ""),
             "resume_date": e.get("generated_on", ""),
+            "critic_score": e.get("critic_score", ""), "critic_issues": e.get("critic_issues", ""),
+            "worth_applying": {True: "yes", False: "no"}.get(e.get("worth_applying"), ""), "fit_note": e.get("fit_note", ""),
+            "dogpatch_labs": "yes" if job.get("dogpatch") else "",
         })
     return rows
 
@@ -135,7 +140,40 @@ def write_csv(path: str = OUT_CSV) -> int:
         w = csv.DictWriter(f, fieldnames=COLUMNS, quoting=csv.QUOTE_MINIMAL)
         w.writeheader()
         w.writerows(rows)
+    write_xlsx(rows)
     return len(rows)
+
+
+def write_xlsx(rows: list[dict], path: str = OUT_XLSX) -> None:
+    """Same rows as the CSV, as Excel: Dogpatch Labs startups on their own sheet."""
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill
+    except ImportError:
+        return
+    wb = Workbook()
+    sheets = {"Jobs": wb.active, "Dogpatch Labs": wb.create_sheet("Dogpatch Labs")}
+    sheets["Jobs"].title = "Jobs"
+    cols = [c for c in COLUMNS if c != "description"] + ["description"]          # long text last
+    for ws in sheets.values():
+        ws.append(cols)
+        for cell in ws[1]:
+            cell.font = Font(bold=True)
+            cell.fill = PatternFill("solid", fgColor="DDE4EE")
+        ws.freeze_panes = "A2"
+    for r in rows:
+        ws = sheets["Dogpatch Labs" if r.get("dogpatch_labs") else "Jobs"]
+        ws.append([r.get(c, "") for c in cols])
+        for c in ("apply_link", "resume_link"):
+            cell = ws.cell(ws.max_row, cols.index(c) + 1)
+            if cell.value:
+                cell.hyperlink = cell.value
+                cell.font = Font(color="0563C1", underline="single")
+    for ws in sheets.values():
+        for i, c in enumerate(cols, 1):
+            ws.column_dimensions[ws.cell(1, i).column_letter].width = 60 if c in ("description", "why_good_fit", "cold_email") else 22
+        ws.auto_filter.ref = ws.dimensions
+    wb.save(path)
 
 
 if __name__ == "__main__":

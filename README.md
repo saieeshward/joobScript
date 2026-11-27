@@ -21,7 +21,13 @@ Finds fresh graduate/junior AI and software jobs in Ireland, screens out the one
 cd Q-Rattor && ../.venv/bin/python pipeline.py   # resumes only
 ```
 
-Every morning at 06:00 on macOS: `./scripts/install_launchd.sh` (remove with `--uninstall`). Settings for the unattended run
+`.venv/bin/python weekly_export.py` writes `exports/jobs_last_7_days.xlsx`: jobs posted in the last 7 days (LinkedIn +
+company boards), one sheet per posting day.
+
+Every morning at 07:00 on macOS: `./scripts/install_launchd.sh` (remove with `--uninstall`). It runs the 7-day export and
+then the nightly scrape + resumes. Use launchd, not cron: cron cannot read the Claude login from the keychain.
+Resumes are drafted by `JOOB_CLAUDE_MODEL`; only those that fail the quality check (stock wording, over one page, or
+missing your matching job keywords) are rewritten by `JOOB_REWRITE_MODEL`, e.g. `claude-opus-5-5`. Settings for the unattended run
 (which LLM, usage caps, resumes per night) live in `nightly.env`, copy it from `nightly.env.example`.
 
 ## Your data (never committed)

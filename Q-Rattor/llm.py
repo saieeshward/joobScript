@@ -4,6 +4,8 @@ LLM backends for the resume pipeline. Claude Code (headless) first, Ollama secon
 Order and limits come from environment variables so cron/launchd can tune them:
     JOOB_LLM_ORDER        default "claude,ollama"   (any subset/order; "ollama" alone = local only)
     JOOB_CLAUDE_MODEL     default "sonnet"          ("haiku" is cheaper, "sonnet" writes better)
+    JOOB_REWRITE_MODEL    default ""                e.g. "claude-opus-5-5": rewrites ONLY resumes the quality
+                                                    check in pipeline.py marks as bad ("" = never rewrite)
     JOOB_MAX_CLAUDE_CALLS default 40                (hard cap per run, retries included)
     JOOB_OLLAMA_MODEL     default "qwen2.5:7b"
     JOOB_OLLAMA_URL       default http://localhost:11434/api/chat
@@ -26,11 +28,13 @@ import requests
 
 ORDER = [s.strip() for s in os.environ.get("JOOB_LLM_ORDER", "claude,ollama").split(",") if s.strip()]
 CLAUDE_MODEL = os.environ.get("JOOB_CLAUDE_MODEL", "sonnet")
+REWRITE_MODEL = os.environ.get("JOOB_REWRITE_MODEL", "").strip()
 MAX_CLAUDE_CALLS = int(os.environ.get("JOOB_MAX_CLAUDE_CALLS", "40"))
 OLLAMA_MODEL = os.environ.get("JOOB_OLLAMA_MODEL", "qwen2.5:7b")
 OLLAMA_URL = os.environ.get("JOOB_OLLAMA_URL", "http://localhost:11434/api/chat")
 
-STATE = {"claude_calls": 0, "claude_disabled": False, "claude_cost_usd": 0.0, "ollama_disabled": False}
+STATE = {"claude_calls": 0, "claude_disabled": False, "claude_cost_usd": 0.0, "ollama_disabled": False,
+         "rewrites": 0}
 
 
 class LLMError(RuntimeError):
@@ -49,14 +53,14 @@ def _extract_json(text: str) -> dict:
         return json.loads(text[start:end + 1])
 
 
-def _claude(system: str, user: str) -> dict:
+def _claude(system: str, user: str, model: str | None = None) -> dict:
     if STATE["claude_disabled"]:
         raise LLMError("claude disabled for this run")
     if STATE["claude_calls"] >= MAX_CLAUDE_CALLS:
         raise LLMError("claude call budget reached (%d)" % MAX_CLAUDE_CALLS)
     STATE["claude_calls"] += 1
     cmd = [
-        "claude", "-p", "--model", CLAUDE_MODEL, "--output-format", "json",
+        "claude", "-p", "--model", model or CLAUDE_MODEL, "--output-format", "json",
         "--tools", "", "--disable-slash-commands", "--no-session-persistence",
         "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
         "--setting-sources", "", "--system-prompt", system,
@@ -76,7 +80,7 @@ def _claude(system: str, user: str) -> dict:
         data = {"is_error": True, "result": raw or proc.stderr}
     if proc.returncode != 0 or data.get("is_error"):
         msg = str(data.get("result") or proc.stderr)[:300]
-        if re.search(r"limit|quota|usage|overloaded|429|credit", msg, re.I):
+        if re.search(r"limit|quota|usage|overloaded|429|credit|not logged in|login", msg, re.I):
             STATE["claude_disabled"] = True
         raise LLMError("claude error: " + msg)
     STATE["claude_cost_usd"] += float(data.get("total_cost_usd") or 0)
@@ -118,7 +122,17 @@ def generate_json(system: str, user: str) -> tuple[dict, str]:
     raise LLMError("; ".join(errors) or "no backends configured")
 
 
+def rewrite_json(system: str, user: str) -> dict:
+    """One call to the stronger rewrite model (Claude only, same budget and usage cut-offs as the draft calls)."""
+    if not REWRITE_MODEL:
+        raise LLMError("no rewrite model configured")
+    if "claude" not in ORDER:
+        raise LLMError("claude is off for this run")
+    STATE["rewrites"] += 1
+    return _claude(system, user, model=REWRITE_MODEL)
+
+
 def summary() -> str:
-    return "claude calls=%d cost=$%.3f%s" % (
-        STATE["claude_calls"], STATE["claude_cost_usd"],
+    return "claude calls=%d (rewrites=%d) cost=$%.3f%s" % (
+        STATE["claude_calls"], STATE["rewrites"], STATE["claude_cost_usd"],
         " (disabled)" if STATE["claude_disabled"] else "")

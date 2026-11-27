@@ -35,6 +35,9 @@ SKIPPED_FILE      = os.path.join(OUTPUT_DIR, "skipped.json")
 FINAL_JSON        = "final_apply.json"
 DRY_RUN          = os.environ.get("JOOB_DRY_RUN", "0") == "1"   # screen only: no LLM, no files written
 FOOD_WORDS        = ["food", "restaurant", "hospitality", "culinary", "kitchen", "catering", "agritech"]
+# Rewrite with the stronger model (JOOB_REWRITE_MODEL, see llm.py) only when the quality check fails.
+MAX_REWRITES         = int(os.environ.get("JOOB_MAX_REWRITES", "8"))              # per run
+REWRITE_MIN_COVERAGE = float(os.environ.get("JOOB_REWRITE_MIN_COVERAGE", "0.7"))  # share of your matching keywords shown
 
 # Shrink ladder: tried in order until the PDF is one page.
 LADDER = [
@@ -219,7 +222,7 @@ def build_user_prompt(job, primary_type, profile, exps, projs_sel, bullet_counts
         "WORK EXPERIENCE to write (this order):\n" + roles + "\n\nAPPROVED WORDING per role (pick the most relevant, "
         "lightly reword for this job):\n" + approved + "\n\nPROJECTS (approved one-liners):\n" + pnames +
         "\n\nBASE SUMMARY (adapt lightly, keep every fact):\n" + base + "\n\n"
-        'Return JSON: {"summary": "...", "skills": ["..."], '
+        'Return JSON: {"headline": "...", "summary": "...", "skills": ["..."], '
         '"work_experience": [{"company": "...", "bullets": ["..."]}], '
         '"projects": [{"name": "...", "desc": "..."}]}\n\n'
         "FIRST, silently extract from the JOB TEXT: its core technical skills, its main responsibilities and the exact "
@@ -234,8 +237,13 @@ def build_user_prompt(job, primary_type, profile, exps, projs_sel, bullet_counts
         "- No internal jargon or process words: no ADR, schema, bench, gates, pipeline stages, licences, ticket "
         "numbers. Keep at most one or two well-known keywords per bullet (LLM, RAG, Python, Rust) and say what they do "
         "in a few words when it is not obvious.\n"
-        "- summary: max 40 words, no first person, no job title or company name; start from the BASE SUMMARY and "
-        "emphasise what this job needs.\n"
+        "- headline (the line under the name): max 100 characters, in the form 'Identity | 2-4 strengths | MSc Computer "
+        "Science (Distinction), Trinity College Dublin'. Identity must be TRUE: a title the candidate has actually held "
+        "(e.g. AI Engineer) or a neutral one (e.g. 'Software engineer', 'MSc Computer Science graduate'), optionally "
+        "angled to this job ('AI Engineer moving into data analytics'). NEVER present the job's own title as if the "
+        "candidate already holds it. Strengths = the job's must-haves the candidate genuinely has, from ALLOWED SKILLS.\n"
+        "- summary: max 40 words, no first person, no company name; lead with what THIS job needs most and the "
+        "candidate's strongest true evidence for it. The BASE SUMMARY is a starting point, not a template.\n"
         "- skills: 14-18 items ordered by relevance to the job, chosen ONLY from ALLOWED SKILLS.\n"
         "- projects: one line, max 22 words, plain English.\n"
         "- Use the job's own keywords only where the candidate genuinely has the skill.\n"
@@ -251,7 +259,8 @@ def build_user_prompt(job, primary_type, profile, exps, projs_sel, bullet_counts
 
 def check_sections(llm_out, resume_data, exps, projs_sel, allowed):
     """Return (clean_dict_or_None, violations). Only returns data built from the selected sections."""
-    texts = [str(llm_out.get("summary", ""))]
+    headline = " ".join(str(llm_out.get("headline", "")).split())
+    texts = [str(llm_out.get("summary", "")), headline]
     by_company = {}
     for w in llm_out.get("work_experience", []) or []:
         by_company[str(w.get("company", "")).strip().lower()] = [str(b) for b in w.get("bullets", [])]
@@ -263,7 +272,9 @@ def check_sections(llm_out, resume_data, exps, projs_sel, allowed):
     bad = guards.number_violations(texts, allowed)
     skills_bad = guards.unsupported_skills(texts, resume_data)
     bad += ["skill not on your approved list: " + s for s in skills_bad]
-    return {"by_company": by_company, "by_proj": by_proj}, bad
+    if len(headline) > 115:
+        bad.append("headline longer than 115 characters")
+    return {"by_company": by_company, "by_proj": by_proj, "headline": headline}, bad
 
 
 def pick_skills(llm_skills, resume_data, job_text_lower):
@@ -304,7 +315,8 @@ def build_content(resume_data, profile, exps, projs_sel, additional, layout, che
     for p in projs_sel:
         desc = checked["by_proj"].get(p["name"].strip().lower()) if checked else None
         projects.append({**p, "desc": desc or p.get("desc", "")})
-    headline = profile.get("headline") or resume_data["personal"].get("headline", "")
+    headline = ((checked or {}).get("headline") or profile.get("headline")      # per-job headline from the model,
+                or resume_data["personal"].get("headline", ""))                # else the fixed one
     return {
         "headline": headline,
         "summary": llm_summary or " ".join(profile.get("summary_focus", "").split()),
@@ -333,7 +345,7 @@ def city(loc):
 
 def link(url, shown=None):
     shown = shown or re.sub(r"^https?://(www\.)?", "", url).rstrip("/")
-    return "\\href{" + url + "}{" + esc(shown) + "}"
+    return "\\mbox{\\href{" + url + "}{" + esc(shown) + "}}"     # never split a link across lines
 
 def exp_tex(experiences, bullet_counts):
     blocks = []
@@ -475,24 +487,67 @@ def base_summary(resume_data, primary_type, layout, profile=None):
         return s["software_backend"]
     return s.get("ai_engineer") or " ".join((profile or {}).get("summary_focus", "").split())
 
-def tailor(resume_data, system_prompt, job, primary_type, profile, exps, projs_sel, allowed, layout="experienced"):
-    """Returns (checked, summary, skills, backend). checked=None means curated fallback."""
+def tailor(resume_data, system_prompt, job, primary_type, profile, exps, projs_sel, allowed, layout="experienced",
+           rewrite_hint=""):
+    """Returns (checked, summary, skills, backend). checked=None means curated fallback.
+    With rewrite_hint, the stronger rewrite model (llm.REWRITE_MODEL) writes it, told what was wrong with the draft."""
     counts = [LADDER[0]["bullets"][min(i, 4)] for i in range(len(exps))]
-    feedback = ""
+    feedback = rewrite_hint
     for attempt in (1, 2):
+        prompt = build_user_prompt(job, primary_type, profile, exps, projs_sel, counts,
+                                   base_summary(resume_data, primary_type, layout, profile), feedback)
         try:
-            out, backend = llm.generate_json(system_prompt,
-                                             build_user_prompt(job, primary_type, profile, exps, projs_sel, counts, base_summary(resume_data, primary_type, layout, profile), feedback))
+            if rewrite_hint:
+                out, backend = llm.rewrite_json(system_prompt, prompt), "rewrite:" + llm.REWRITE_MODEL
+            else:
+                out, backend = llm.generate_json(system_prompt, prompt)
         except llm.LLMError as ex:
             print("  LLM unavailable (" + str(ex)[:140] + "), using curated bullets")
             return None, "", [], "curated"
         checked, bad = check_sections(out, resume_data, exps, projs_sel, allowed)
         if not bad:
-            summary = str(out.get("summary", "")).strip() if backend == "claude" else ""   # weaker models: approved summary
+            strong = backend == "claude" or backend.startswith("rewrite:")
+            summary = str(out.get("summary", "")).strip() if strong else ""   # weaker models: approved summary
             return checked, summary, out.get("skills", []), backend
-        feedback = "remove or fix these (not in the candidate facts / approved skills): %s." % ", ".join(bad)
+        feedback = ((rewrite_hint + " ALSO ") if rewrite_hint else "") + \
+            "remove or fix these (not in the candidate facts / approved skills): %s." % ", ".join(bad)
         print("  Fact check failed (" + backend + ", attempt " + str(attempt) + "): " + ", ".join(bad))
     return None, "", [], "curated"
+
+
+# ── Quality check: decides whether a draft is bad enough to pay for a rewrite ──────────────────────────
+def pdf_text(pdf_path):
+    try:
+        return subprocess.run(["pdftotext", pdf_path, "-"], capture_output=True, text=True, timeout=30).stdout.lower()
+    except Exception:
+        return ""
+
+
+def resume_quality(pdf_path, pages, backend, resume_data, job):
+    """Model-free judge, same measure as the ats_match_pct column in jobs_to_apply.csv.
+    Returns (problems, coverage, missing): problems is empty when the resume is good enough to keep."""
+    problems = []
+    if backend == "curated":
+        problems.append("fell back to stock wording (model failed or broke the fact check)")
+    if pages != 1:
+        problems.append("does not fit on one page (%d)" % pages)
+    have = guards.match_report(resume_data, job.get("job_name", ""), job.get("description", ""))["have"]
+    text = pdf_text(pdf_path)
+    missing = [k for k in have if not guards.has_term(k, text)] if text else []
+    coverage = 1 - len(missing) / len(have) if have else 1.0
+    if len(have) >= 3 and coverage < REWRITE_MIN_COVERAGE:
+        problems.append("leaves out %d of %d job keywords you have (%s)" % (len(missing), len(have), ", ".join(missing)))
+    return problems, coverage, missing
+
+
+def quality_rank(pages, backend, coverage):
+    return (pages == 1, backend != "curated", coverage)
+
+
+def remove_outputs(*paths):
+    for p in paths:
+        if p and os.path.exists(p):
+            os.remove(p)
 
 
 def slugify(s):
@@ -515,7 +570,7 @@ def main():
     allowed = guards.allowed_numbers(resume_data)
     print("Unprocessed jobs:", len(jobs), "| limit:", JOBS_PER_SESSION, "| LLM order:", llm.ORDER, "\n")
 
-    produced = 0
+    produced = rewrites = 0
     for job in jobs:
         if produced >= JOBS_PER_SESSION:
             break
@@ -571,22 +626,53 @@ def main():
             continue
 
         print("  Generating: %s - %s [%s, %s]" % (title, job.get("company", ""), primary_type, layout))
+
+        def make_content(checked, summary, skills):
+            content = build_content(resume_data, profile, exps, projs_sel, additional, layout, checked,
+                                    summary or base_summary(resume_data, primary_type, layout, profile), skills, text.lower())
+            # curated bullets for all projects (not only the 4 the LLM saw) so the ladder can swap in others
+            for p in projs[LADDER[0]["n_proj"]:]:
+                content["projects"].append({**p, "desc": p.get("desc", "")})
+            return content
+
         checked, summary, skills, backend = tailor(resume_data, system_prompt, job, primary_type,
                                                    profile, exps, projs_sel, allowed, layout)
-        content = build_content(resume_data, profile, exps, projs_sel, additional, layout, checked,
-                                summary or base_summary(resume_data, primary_type, layout, profile), skills, text.lower())
-        # curated bullets for all projects (not only the 4 the LLM saw) so the ladder can swap in others
-        for p in projs[LADDER[0]["n_proj"]:]:
-            content["projects"].append({**p, "desc": p.get("desc", "")})
-
         slug = str(len(final_json) + 1).zfill(3) + "_" + slugify(job.get("company", "")) + "_" + slugify(title)
         try:
-            tex_path, pdf_path, pages, step = render_one_page(template_text, resume_data, content,
+            tex_path, pdf_path, pages, step = render_one_page(template_text, resume_data,
+                                                              make_content(checked, summary, skills),
                                                               os.path.join(OUTPUT_DIR, slug))
         except RuntimeError as e:
             print("  FAILED:", e)
             continue
         print("  PDF: %s (%d page%s, shrink step %d, %s)" % (pdf_path, pages, "" if pages == 1 else "s", step, backend))
+
+        problems, coverage, missing = resume_quality(pdf_path, pages, backend, resume_data, job)
+        if problems and llm.REWRITE_MODEL and rewrites < MAX_REWRITES and not llm.STATE["claude_disabled"]:
+            rewrites += 1
+            print("  Quality check failed (%s) -> rewriting with %s" % ("; ".join(problems), llm.REWRITE_MODEL))
+            hint = ("A first draft of this resume was judged weak: " + "; ".join(problems) + "."
+                    + (" Where the candidate facts genuinely support it, make sure the resume says: "
+                       + ", ".join(missing) + "." if missing else ""))
+            r = tailor(resume_data, system_prompt, job, primary_type, profile, exps, projs_sel, allowed, layout,
+                       rewrite_hint=hint)
+            if r[3] != "curated":
+                try:
+                    r_tex, r_pdf, r_pages, r_step = render_one_page(template_text, resume_data, make_content(*r[:3]),
+                                                                    os.path.join(OUTPUT_DIR, slug + "_rw"))
+                    _, r_cov, _ = resume_quality(r_pdf, r_pages, r[3], resume_data, job)
+                    if quality_rank(r_pages, r[3], r_cov) > quality_rank(pages, backend, coverage):
+                        print("  Rewrite kept: keywords %d%% -> %d%%" % (100 * coverage, 100 * r_cov))
+                        remove_outputs(tex_path, pdf_path)
+                        tex_path, pdf_path, pages, backend, coverage = r_tex, r_pdf, r_pages, r[3], r_cov
+                    else:
+                        print("  Rewrite not better (keywords %d%%), keeping the draft" % (100 * r_cov))
+                        remove_outputs(r_tex, r_pdf)
+                except RuntimeError as e:
+                    print("  Rewrite render FAILED:", e)
+        elif problems:
+            print("  Quality check: " + "; ".join(problems) + " (no rewrite: "
+                  + ("JOOB_REWRITE_MODEL not set" if not llm.REWRITE_MODEL else "Claude unavailable this run" if llm.STATE["claude_disabled"] else "rewrite limit reached") + ")")
         cache.append({"fingerprint": fp, "pdf_path": pdf_path, "tex_path": tex_path, "job_title": title,
                       "generator": backend, "generated_on": datetime.now().isoformat()})
         final_json.append({**entry, "pdf_path": pdf_path, "tex_path": tex_path, "reused": False,

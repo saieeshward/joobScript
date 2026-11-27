@@ -216,6 +216,9 @@ def main() -> int:
         else:
             settle_llm_order()
         ok, out = run_step("Generate resumes", [py, "pipeline.py"], QR, 90 * 60)
+        # Opus critic: judge tonight's resumes like a recruiter + hiring manager, rewrite the weak ones.
+        if ok and not dry and "claude" in os.environ["JOOB_LLM_ORDER"] and os.environ.get("JOOB_CRITIC", "1") != "0":
+            run_step("Critic + rewrites", [py, "critic.py", "--since", date.today().isoformat()], QR, 120 * 60)
         n = write_summary(before_skipped, out) if not dry else 0
         log(f"=== nightly end: {n} resume(s) ===")
         if not dry:
